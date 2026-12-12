@@ -281,7 +281,7 @@ func TestStatusJSONHasNoSecrets(t *testing.T) {
 	r, w, _ := os.Pipe()
 	old := os.Stdout
 	os.Stdout = w
-	err := cmdStatusJSON(m)
+	err := cmdStatusJSON(m, false)
 	w.Close()
 	os.Stdout = old
 	if err != nil {
@@ -296,6 +296,74 @@ func TestStatusJSONHasNoSecrets(t *testing.T) {
 	}
 	if strings.Contains(out, "r-accA") || strings.Contains(out, "id_token") {
 		t.Fatalf("status --json leaked a credential:\n%s", out)
+	}
+}
+
+// statusJSONOf runs `aisw status --json [--saved]` and parses what it prints.
+func statusJSONOf(t *testing.T, saved bool) []statusJSON {
+	t.Helper()
+	m, _ := loadMeta()
+	r, w, _ := os.Pipe()
+	old := os.Stdout
+	os.Stdout = w
+	err := cmdStatusJSON(m, saved)
+	w.Close()
+	os.Stdout = old
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 1<<16)
+	n, _ := r.Read(buf)
+	var parsed []statusJSON
+	if err := json.Unmarshal(buf[:n], &parsed); err != nil {
+		t.Fatalf("not valid JSON: %v\n%s", err, buf[:n])
+	}
+	return parsed
+}
+
+func TestStatusJSONSavedGivesTheLimitsOfTheOtherAccountsOnlyWhenAsked(t *testing.T) {
+	resetState(t)
+	reset := time.Now().Add(72 * time.Hour).Unix()
+	log := func(acc string, week int) string {
+		return `{"type":"session_meta","payload":{"creator_account_id":"` + acc + `"}}
+{"timestamp":"2026-11-01T00:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":10,"resets_at":` + fmt.Sprint(reset) + `},"secondary":{"used_percent":` + fmt.Sprint(week) + `,"resets_at":` + fmt.Sprint(reset) + `}}}}
+`
+	}
+	writeFile(t, filepath.Join(codexHome(), "sessions", "2026", "11", "03", "rollout-a.jsonl"), log("accA", 20))
+	writeFile(t, filepath.Join(codexHome(), "sessions", "2026", "11", "03", "rollout-b.jsonl"), log("accB", 60))
+	writeFile(t, codexAuthPath(), codexAuth("a@x.com", "plus", "accA"))
+	if err := cmdSave([]string{"alpha", "codex"}); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, codexAuthPath(), codexAuth("b@x.com", "plus", "accB"))
+	if err := cmdSave([]string{"beta", "codex"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := switchTo("alpha", []string{"codex"}); err != nil {
+		t.Fatal(err)
+	}
+	find := func(list []statusJSON, tool, profile string) *accountJSON {
+		for _, st := range list {
+			for i := range st.Saved {
+				if st.Tool == tool && st.Saved[i].Profile == profile {
+					return &st.Saved[i]
+				}
+			}
+		}
+		return nil
+	}
+	// Without --saved the others carry no limits.
+	if b := find(statusJSONOf(t, false), "codex", "beta"); b == nil || b.Usage != nil {
+		t.Fatalf("beta without --saved: %+v", b)
+	}
+	// With it, the account that isn't in use has its own, with when its week resets; the one in use repeats its own.
+	list := statusJSONOf(t, true)
+	b, a := find(list, "codex", "beta"), find(list, "codex", "alpha")
+	if b == nil || b.Active || b.Usage == nil || b.Usage.WeekPercent == nil || *b.Usage.WeekPercent != 60 || b.Usage.WeekResets == "" {
+		t.Fatalf("beta: %+v", b)
+	}
+	if a == nil || !a.Active || a.Usage == nil || a.Usage.WeekPercent == nil || *a.Usage.WeekPercent != 20 {
+		t.Fatalf("alpha: %+v", a)
 	}
 }
 
@@ -431,13 +499,13 @@ func TestClaudeUsageParsesResponse(t *testing.T) {
 		if r.Header.Get("Authorization") != "Bearer tok" {
 			t.Errorf("missing bearer token")
 		}
-		body := `{"five_hour":{"utilization":31.0,"resets_at":"2099-01-01T10:00:00+00:00"},"seven_day":{"utilization":12.0}}`
+		body := `{"five_hour":{"utilization":31.0,"resets_at":"2099-01-01T10:00:00+00:00"},"seven_day":{"utilization":12.0,"resets_at":"2099-01-05T10:00:00+00:00"}}`
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
 	})}
 	valid := Snapshot{"keychain": fmt.Sprintf(`{"claudeAiOauth":{"accessToken":"tok","expiresAt":%d}}`,
 		time.Now().Add(time.Hour).UnixMilli())}
 	u := claudeUsage(valid)
-	if u.FiveHour != 31 || u.Week != 12 || u.FiveReset.Year() != 2099 {
+	if u.FiveHour != 31 || u.Week != 12 || u.FiveReset.Year() != 2099 || u.WeekReset.Day() != 5 {
 		t.Fatalf("got %+v", u)
 	}
 	if s := u.short(); !strings.Contains(s, "5h 31%") || !strings.Contains(s, "wk 12%") {
@@ -452,6 +520,36 @@ func TestUsageJSONOmitsPastReset(t *testing.T) {
 	}
 	if toUsageJSON(usageInfo{FiveHour: -1, Week: -1}) != nil {
 		t.Fatal("unknown usage must be omitted")
+	}
+}
+
+func TestUsageJSONHasTheWeekResetWhileItRuns(t *testing.T) {
+	j := toUsageJSON(usageInfo{FiveHour: 1, Week: 5, WeekReset: time.Now().Add(48 * time.Hour)})
+	if j == nil || j.WeekResets == "" {
+		t.Fatalf("a running week window must give its reset: %+v", j)
+	}
+	if _, err := time.Parse(time.RFC3339, j.WeekResets); err != nil {
+		t.Fatalf("not a time: %q", j.WeekResets)
+	}
+	past := toUsageJSON(usageInfo{FiveHour: 1, Week: 5, WeekReset: time.Now().Add(-time.Hour)})
+	if past == nil || past.WeekResets != "" {
+		t.Fatalf("a reset that has passed is left out: %+v", past)
+	}
+	none := toUsageJSON(usageInfo{FiveHour: 1, Week: 5})
+	if none == nil || none.WeekResets != "" {
+		t.Fatalf("an unknown reset is left out: %+v", none)
+	}
+}
+
+func TestCodexUsageGivesTheWeekReset(t *testing.T) {
+	future := time.Now().Add(72 * time.Hour).Unix()
+	log := `{"type":"session_meta","payload":{"creator_account_id":"accW"}}
+{"timestamp":"2026-11-01T00:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":10,"resets_at":` + fmt.Sprint(future) + `},"secondary":{"used_percent":30,"resets_at":` + fmt.Sprint(future) + `}}}}
+`
+	writeFile(t, filepath.Join(codexHome(), "sessions", "2026", "11", "02", "rollout-w.jsonl"), log)
+	u := codexUsage(Snapshot{"auth": codexAuth("w@x.com", "plus", "accW")})
+	if u.Week != 30 || u.WeekReset.Unix() != future {
+		t.Fatalf("got week=%v reset=%v", u.Week, u.WeekReset)
 	}
 }
 

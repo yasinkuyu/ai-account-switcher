@@ -32,7 +32,7 @@ const usage = `aisw — switch accounts in your AI coding CLIs
   aisw <tool> <name>           switch one tool, e.g. aisw claude max
   aisw <name>                  switch every tool saved under that name
   aisw undo [tool...]          go back to the login before the last switch
-  aisw status [--json]         which account each tool is using now
+  aisw status [--json [--saved]] which account each tool is using now (--saved: limits of the others too)
   aisw list                    list saved accounts
   aisw save [name] [tool...]   save current logins under a name you choose
   aisw rm <name> [tool...]     delete a saved account
@@ -220,6 +220,7 @@ type usageJSON struct {
 	FiveHourPercent *float64 `json:"five_hour_percent"`
 	FiveHourResets  string   `json:"five_hour_resets_at,omitempty"`
 	WeekPercent     *float64 `json:"week_percent"`
+	WeekResets      string   `json:"week_resets_at,omitempty"` // only while that window is still running
 }
 
 func toUsageJSON(u usageInfo) *usageJSON {
@@ -237,6 +238,9 @@ func toUsageJSON(u usageInfo) *usageJSON {
 	if u.Week >= 0 {
 		v := u.Week
 		j.WeekPercent = &v
+		if u.WeekReset.After(time.Now()) {
+			j.WeekResets = u.WeekReset.UTC().Format(time.RFC3339)
+		}
 	}
 	return j
 }
@@ -245,9 +249,12 @@ type accountJSON struct {
 	Profile string `json:"profile"`
 	Account string `json:"account"`
 	Active  bool   `json:"active"`
+	// Limits of this saved account, only with `status --json --saved` and when they can be read without
+	// refreshing its login (a Claude login whose token has run out has none).
+	Usage *usageJSON `json:"usage,omitempty"`
 }
 
-func cmdStatusJSON(m *Meta) error {
+func cmdStatusJSON(m *Meta, saved bool) error {
 	var out []statusJSON
 	for _, t := range tools {
 		st := statusJSON{Tool: t.Name(), Title: t.Title(), Saved: []accountJSON{}}
@@ -275,6 +282,9 @@ func cmdStatusJSON(m *Meta) error {
 			seen[e.ID] = true
 			st.Saved = append(st.Saved, accountJSON{Profile: n, Account: e.Label, Active: e.ID != "" && e.ID == curID})
 		}
+		if saved && hasUsage(t) {
+			fillSavedUsage(m, t, &st)
+		}
 		out = append(out, st)
 	}
 	b, err := json.MarshalIndent(out, "", "  ")
@@ -285,13 +295,35 @@ func cmdStatusJSON(m *Meta) error {
 	return nil
 }
 
+// fillSavedUsage reads the limits of the saved accounts that aren't in use (the one in use already has them
+// in st.Usage), all at once. The saved login is only read, never refreshed.
+func fillSavedUsage(m *Meta, t Tool, st *statusJSON) {
+	var jobs []func()
+	for i := range st.Saved {
+		a := &st.Saved[i]
+		if a.Active {
+			a.Usage = st.Usage
+			continue
+		}
+		e := m.Profiles[a.Profile][t.Name()]
+		jobs = append(jobs, func() {
+			snap, err := blobGet(t.Name()+"/"+a.Profile, e.Chunks)
+			if err != nil {
+				return
+			}
+			a.Usage = toUsageJSON(usageFor(t, snap))
+		})
+	}
+	fillUsage(jobs)
+}
+
 func cmdStatus(args []string) error {
 	m, err := loadMeta()
 	if err != nil {
 		return err
 	}
 	if len(args) > 0 && args[0] == "--json" {
-		return cmdStatusJSON(m)
+		return cmdStatusJSON(m, len(args) > 1 && args[1] == "--saved")
 	}
 	for _, t := range tools {
 		stop := spinner("Checking " + t.Title() + "…")

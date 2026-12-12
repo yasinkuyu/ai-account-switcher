@@ -25,6 +25,7 @@ type usageInfo struct {
 	FiveHour  float64 // percent used, -1 = unknown
 	Week      float64
 	FiveReset time.Time
+	WeekReset time.Time // zero = unknown
 	AsOf      time.Time // for data taken from logs
 }
 
@@ -56,6 +57,9 @@ func (u usageInfo) short() string {
 	}
 	return strings.Join(parts, " · ")
 }
+
+// hasUsage says whether aisw can read limits for a tool at all.
+func hasUsage(t Tool) bool { return t.Name() == "claude" || t.Name() == "codex" }
 
 func usageFor(t Tool, s Snapshot) usageInfo {
 	switch t.Name() {
@@ -118,6 +122,7 @@ func claudeUsage(s Snapshot) usageInfo {
 	}
 	if d.SevenDay != nil && d.SevenDay.Utilization != nil {
 		u.Week = *d.SevenDay.Utilization
+		u.WeekReset, _ = time.Parse(time.RFC3339Nano, d.SevenDay.ResetsAt)
 	}
 	return u
 }
@@ -224,6 +229,9 @@ func codexLogUsage(path, accountID string) (usageInfo, bool) {
 	}
 	if w := last.Payload.Limits.Secondary; w != nil {
 		u.Week = w.Used
+		if w.ResetsAt > 0 {
+			u.WeekReset = time.Unix(w.ResetsAt, 0)
+		}
 		if w.ResetsAt > 0 && time.Unix(w.ResetsAt, 0).Before(now) {
 			u.Week = 0
 		}

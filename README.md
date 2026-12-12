@@ -105,7 +105,7 @@ For scripts and power users — everything is also in the menu.
 | `aisw <tool> <name>` | Switch one tool, e.g. `aisw claude max` |
 | `aisw <name>` | Switch every tool saved under that name |
 | `aisw undo` | Go back to the login you had before the last switch |
-| `aisw status [--json]` | Which account each tool is using right now (`--json` for scripts and agents) |
+| `aisw status [--json [--saved]]` | Which account each tool is using right now (`--json` for scripts and agents; `--saved` adds the limits of the saved accounts that are not in use, where they can be read) |
 | `aisw list` | List saved accounts |
 | `aisw save [name] [tool]` | Save the current logins under a name of your choice |
 | `aisw rm <name> [tool]` | Delete a saved account |
@@ -192,7 +192,7 @@ If you revoke it elsewhere (or it expires after a long time unused), add it agai
 `aisw` is easy for coding agents to use and to understand:
 
 - [`AGENTS.md`](AGENTS.md) — how agents should use `aisw` safely and how to work on this code
-- `aisw status --json` — machine-readable state of every tool (never contains tokens)
+- `aisw status --json` — machine-readable state of every tool (never contains tokens). Limits come with when each window resets (`five_hour_resets_at`, `week_resets_at`); `--saved` also gives the limits of the saved accounts that are not in use, for those whose login is still valid (one request to the provider for each)
 
 ## FAQ
 
