@@ -249,9 +249,13 @@ type accountJSON struct {
 	Profile string `json:"profile"`
 	Account string `json:"account"`
 	Active  bool   `json:"active"`
-	// Limits of this saved account, only with `status --json --saved` and when they can be read without
-	// refreshing its login (a Claude login whose token has run out has none).
+	// Limits of this saved account, only with `status --json --saved`. A Claude login whose token has run out
+	// is refreshed for them, and the new tokens saved (see refresh.go).
 	Usage *usageJSON `json:"usage,omitempty"`
+	// The provider refused this saved login when it was refreshed: it has to be signed in again (aisw add).
+	NeedsLogin bool `json:"needs_login,omitempty"`
+	// Why the provider gave no limits for it, in its own words, when it refused the login.
+	Problem string `json:"problem,omitempty"`
 }
 
 func cmdStatusJSON(m *Meta, saved bool) error {
@@ -296,8 +300,26 @@ func cmdStatusJSON(m *Meta, saved bool) error {
 }
 
 // fillSavedUsage reads the limits of the saved accounts that aren't in use (the one in use already has them
-// in st.Usage), all at once. The saved login is only read, never refreshed.
+// in st.Usage), all at once. Claude logins whose access token has run out are refreshed first.
 func fillSavedUsage(m *Meta, t Tool, st *statusJSON) {
+	if t.Name() == "claude" {
+		var names []string
+		for _, a := range st.Saved {
+			if !a.Active {
+				names = append(names, a.Profile)
+			}
+		}
+		if unlock, ok := lockProfiles(5 * time.Second); ok {
+			if fresh, err := loadMeta(); err == nil {
+				revoked := refreshSavedClaude(fresh, names)
+				for i := range st.Saved {
+					st.Saved[i].NeedsLogin = revoked[st.Saved[i].Profile]
+				}
+				*m = *fresh
+			}
+			unlock()
+		}
+	}
 	var jobs []func()
 	for i := range st.Saved {
 		a := &st.Saved[i]
@@ -311,7 +333,8 @@ func fillSavedUsage(m *Meta, t Tool, st *statusJSON) {
 			if err != nil {
 				return
 			}
-			a.Usage = toUsageJSON(usageFor(t, snap))
+			u := usageFor(t, snap)
+			a.Usage, a.Problem = toUsageJSON(u), u.Problem
 		})
 	}
 	fillUsage(jobs)
@@ -477,6 +500,12 @@ func cmdSave(args []string) error {
 }
 
 func switchTo(name string, args []string) error {
+	// A saved login being refreshed (status --saved) must not be copied half-way.
+	unlock, ok := lockProfiles(20 * time.Second)
+	if !ok {
+		return errors.New("another aisw is updating the saved logins; try again in a moment")
+	}
+	defer unlock()
 	m, err := loadMeta()
 	if err != nil {
 		return err

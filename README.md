@@ -192,7 +192,7 @@ If you revoke it elsewhere (or it expires after a long time unused), add it agai
 `aisw` is easy for coding agents to use and to understand:
 
 - [`AGENTS.md`](AGENTS.md) — how agents should use `aisw` safely and how to work on this code
-- `aisw status --json` — machine-readable state of every tool (never contains tokens). Limits come with when each window resets (`five_hour_resets_at`, `week_resets_at`); `--saved` also gives the limits of the saved accounts that are not in use, for those whose login is still valid (one request to the provider for each)
+- `aisw status --json` — machine-readable state of every tool (never contains tokens). Limits come with when each window resets (`five_hour_resets_at`, `week_resets_at`); `--saved` also gives the limits of the saved accounts that are not in use, refreshing a Claude login whose token has run out (one request to the provider for each)
 
 ## FAQ
 
@@ -232,8 +232,11 @@ the switch after a restart.
 
 **Where do the usage limits come from?**
 Claude Code: the same endpoint Claude Code's `/usage` screen uses, called with
-that account's saved login (skipped if the login has expired — `aisw` never
-refreshes a saved login). Codex: the latest limits Codex itself wrote into its
+that account's saved login. With `status --json --saved`, a saved login whose
+access token has run out is refreshed the way Claude Code refreshes its own, and
+the new tokens go back into the saved account (never the login Claude Code is
+using; a switch waits while it happens). A login the provider refuses comes back
+with `needs_login` or its reason in `problem`. Codex: the latest limits Codex itself wrote into its
 session logs for that account, so no network request. Other tools don't expose
 their limits locally yet.
 

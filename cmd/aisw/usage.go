@@ -27,6 +27,8 @@ type usageInfo struct {
 	FiveReset time.Time
 	WeekReset time.Time // zero = unknown
 	AsOf      time.Time // for data taken from logs
+	// Why the provider gave no limits, in its own words, when it refused this login (Claude: 401 or 403).
+	Problem string
 }
 
 func (u usageInfo) known() bool { return u.FiveHour >= 0 || u.Week >= 0 }
@@ -101,6 +103,19 @@ func claudeUsage(s Snapshot) usageInfo {
 		return none
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == 401 || resp.StatusCode == 403 {
+		var e struct {
+			Error struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&e)
+		none.Problem = e.Error.Message
+		if none.Problem == "" {
+			none.Problem = resp.Status
+		}
+		return none
+	}
 	if resp.StatusCode != 200 {
 		return none
 	}
