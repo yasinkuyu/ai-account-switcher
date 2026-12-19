@@ -221,13 +221,14 @@ type usageJSON struct {
 	FiveHourResets  string   `json:"five_hour_resets_at,omitempty"`
 	WeekPercent     *float64 `json:"week_percent"`
 	WeekResets      string   `json:"week_resets_at,omitempty"` // only while that window is still running
+	ResetCredits    int      `json:"reset_credits,omitempty"`  // free resets of the limits the account has
 }
 
 func toUsageJSON(u usageInfo) *usageJSON {
 	if !u.known() {
 		return nil
 	}
-	j := &usageJSON{}
+	j := &usageJSON{ResetCredits: u.ResetCredits}
 	if u.FiveHour >= 0 {
 		v := u.FiveHour
 		j.FiveHourPercent = &v
@@ -300,9 +301,9 @@ func cmdStatusJSON(m *Meta, saved bool) error {
 }
 
 // fillSavedUsage reads the limits of the saved accounts that aren't in use (the one in use already has them
-// in st.Usage), all at once. Claude logins whose access token has run out are refreshed first.
+// in st.Usage), all at once. Claude and Codex logins whose access token has run out are refreshed first.
 func fillSavedUsage(m *Meta, t Tool, st *statusJSON) {
-	if t.Name() == "claude" {
+	if r, ok := map[string]refresher{"claude": claudeRefresher, "codex": codexRefresher}[t.Name()]; ok {
 		var names []string
 		for _, a := range st.Saved {
 			if !a.Active {
@@ -311,7 +312,7 @@ func fillSavedUsage(m *Meta, t Tool, st *statusJSON) {
 		}
 		if unlock, ok := lockProfiles(5 * time.Second); ok {
 			if fresh, err := loadMeta(); err == nil {
-				revoked := refreshSavedClaude(fresh, names)
+				revoked := refreshSaved(fresh, r, names)
 				for i := range st.Saved {
 					st.Saved[i].NeedsLogin = revoked[st.Saved[i].Profile]
 				}

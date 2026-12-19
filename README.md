@@ -236,8 +236,11 @@ that account's saved login. With `status --json --saved`, a saved login whose
 access token has run out is refreshed the way Claude Code refreshes its own, and
 the new tokens go back into the saved account (never the login Claude Code is
 using; a switch waits while it happens). A login the provider refuses comes back
-with `needs_login` or its reason in `problem`. Codex: the latest limits Codex itself wrote into its
-session logs for that account, so no network request. Other tools don't expose
+with `needs_login` or its reason in `problem`. Codex:
+the endpoint Codex's own /status uses, with that account's saved login (refreshed
+the same way when it has run out), including any free limit resets the account
+has; the latest limits Codex wrote into its session logs when that endpoint gives
+none. Other tools don't expose
 their limits locally yet.
 
 **An API key environment variable is set.**

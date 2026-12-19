@@ -164,6 +164,20 @@ func addAccount(m *Meta, t Tool) error {
 		stop()
 		return err
 	}
+	// A login saved before is saved again as it is now: tools refresh their tokens, so the copy saved then
+	// may no longer work, and the live one is cleared right after this.
+	if cur != nil && !unreliable(t, cur) {
+		if p := matchProfile(m, t.Name(), t.Identify(cur).ID); p != "" {
+			if err := store(m, t, p, cur); err != nil {
+				stop()
+				return err
+			}
+			if err := saveMeta(m); err != nil {
+				stop()
+				return err
+			}
+		}
+	}
 	prev, err := autoSave(m, t, cur)
 	stop()
 	if err != nil {

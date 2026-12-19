@@ -174,3 +174,98 @@ func TestClaudeUsageSaysWhyTheProviderRefusedTheLogin(t *testing.T) {
 		t.Fatalf("got %+v", u)
 	}
 }
+
+func TestAddingAnAccountKeepsTheCurrentLoginAsItIsNow(t *testing.T) {
+	m := resetState(t)
+	// [main] was saved a while ago; Codex has refreshed its tokens since.
+	writeFile(t, codexAuthPath(), codexAuth("a@x.com", "plus", "accA"))
+	if err := cmdSave([]string{"main", "codex"}); err != nil {
+		t.Fatal(err)
+	}
+	fresh := strings.Replace(codexAuth("a@x.com", "plus", "accA"), `"r-accA"`, `"r-fresh"`, 1)
+	writeFile(t, codexAuthPath(), fresh)
+	m, _ = loadMeta()
+	fakeLogin(t, true)
+	if err := addAccount(m, codexTool{}); err != nil {
+		t.Fatal(err)
+	}
+	m, _ = loadMeta()
+	s, err := blobGet("codex/main", m.Profiles["main"]["codex"].Chunks)
+	if err != nil || s["auth"] != fresh {
+		t.Fatalf("[main] kept the old login (%v): %s", err, s["auth"])
+	}
+}
+
+func codexAuthWith(account, access, refresh string, exp time.Time) string {
+	tok := fakeJWT(map[string]interface{}{"exp": exp.Unix()})
+	_ = access
+	return fmt.Sprintf(`{"auth_mode":"chatgpt","tokens":{"id_token":%q,"access_token":%q,"refresh_token":%q,"account_id":%q},"last_refresh":"2026-10-22T12:00:00Z"}`,
+		fakeJWT(map[string]interface{}{"email": account + "@x.com"}), tok, refresh, account)
+}
+
+func TestCodexLimitsComeFromTheProviderWithFreeResets(t *testing.T) {
+	t.Setenv("AISW_OFFLINE", "")
+	old := usageClient
+	defer func() { usageClient = old }()
+	usageClient = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() != codexUsageURL || r.Header.Get("ChatGPT-Account-Id") != "accR" || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+			t.Errorf("unexpected request %s %v", r.URL, r.Header)
+		}
+		body := `{"plan_type":"team","rate_limit":{"primary_window":{"used_percent":12,"limit_window_seconds":18000,"reset_at":4102444800},
+			"secondary_window":{"used_percent":40,"limit_window_seconds":604800,"reset_at":4102876800}},"rate_limit_reset_credits":{"available_count":2}}`
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
+	})}
+	u := usageFor(codexTool{}, Snapshot{"auth": codexAuthWith("accR", "", "r1", time.Now().Add(time.Hour))})
+	if u.FiveHour != 12 || u.Week != 40 || u.WeekReset.Year() != 2100 || u.ResetCredits != 2 {
+		t.Fatalf("got %+v", u)
+	}
+	if j := toUsageJSON(u); j.ResetCredits != 2 {
+		t.Fatalf("json: %+v", j)
+	}
+	// An expired login isn't sent: the logs answer instead (none here).
+	if u := usageFor(codexTool{}, Snapshot{"auth": codexAuthWith("accR", "", "r1", time.Now().Add(-time.Hour))}); u.known() {
+		t.Fatalf("expired login used: %+v", u)
+	}
+}
+
+func TestExpiredSavedCodexLoginIsRefreshed(t *testing.T) {
+	m := resetState(t)
+	put := func(name, auth string) {
+		n, err := blobPut("codex/"+name, Snapshot{"auth": auth})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Profiles[name] == nil {
+			m.Profiles[name] = map[string]ToolEntry{}
+		}
+		m.Profiles[name]["codex"] = ToolEntry{Chunks: n, ID: name}
+	}
+	put("rasim", codexAuthWith("accR", "", "r-old", time.Now().Add(-time.Hour)))
+	put("main", codexAuthWith("accM", "", "r-live", time.Now().Add(-time.Hour)))
+	_ = saveMeta(m)
+	writeFile(t, codexAuthPath(), codexAuthWith("accM", "", "r-live", time.Now().Add(-time.Hour)))
+	old := tokenClient
+	defer func() { tokenClient = old }()
+	calls := 0
+	tokenClient = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		calls++
+		var body map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if r.URL.String() != codexTokenURL || body["client_id"] != codexClientID || body["refresh_token"] != "r-old" {
+			t.Errorf("unexpected refresh %s %v", r.URL, body)
+		}
+		resp := fmt.Sprintf(`{"id_token":"i2","access_token":%q,"refresh_token":"r-new"}`, fakeJWT(map[string]interface{}{"exp": time.Now().Add(10 * 24 * time.Hour).Unix()}))
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(resp)), Header: http.Header{}}, nil
+	})}
+	m, _ = loadMeta()
+	refreshSaved(m, codexRefresher, []string{"rasim", "main"})
+	m, _ = loadMeta()
+	s, _ := blobGet("codex/rasim", m.Profiles["rasim"]["codex"].Chunks)
+	got := readCodexTokens(s)
+	if got.Refresh != "r-new" || got.expiresSoon() || !strings.Contains(s["auth"], `"auth_mode":"chatgpt"`) || strings.Contains(s["auth"], "2026-10-22") {
+		t.Fatalf("rasim not refreshed: %s", s["auth"])
+	}
+	if calls != 1 { // never the login Codex is using
+		t.Fatalf("refresh requests: %d", calls)
+	}
+}

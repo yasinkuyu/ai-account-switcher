@@ -29,6 +29,8 @@ type usageInfo struct {
 	AsOf      time.Time // for data taken from logs
 	// Why the provider gave no limits, in its own words, when it refused this login (Claude: 401 or 403).
 	Problem string
+	// Free resets of the limits the account has (Codex: rate_limit_reset_credits).
+	ResetCredits int
 }
 
 func (u usageInfo) known() bool { return u.FiveHour >= 0 || u.Week >= 0 }
@@ -57,6 +59,9 @@ func (u usageInfo) short() string {
 	if u.Week >= 0 {
 		parts = append(parts, "wk "+pct(u.Week))
 	}
+	if u.ResetCredits > 0 {
+		parts = append(parts, fmt.Sprintf("%d free reset(s)", u.ResetCredits))
+	}
 	return strings.Join(parts, " · ")
 }
 
@@ -68,7 +73,14 @@ func usageFor(t Tool, s Snapshot) usageInfo {
 	case "claude":
 		return claudeUsage(s)
 	case "codex":
-		return codexUsage(s)
+		// The provider's own numbers, else what Codex last wrote into its logs (keeping why it refused).
+		api, ok := codexAPIUsage(s)
+		if ok {
+			return api
+		}
+		u := codexUsage(s)
+		u.Problem = api.Problem
+		return u
 	}
 	return usageInfo{FiveHour: -1, Week: -1}
 }

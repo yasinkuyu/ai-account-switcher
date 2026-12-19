@@ -12,13 +12,13 @@ import (
 	"time"
 )
 
-// Saved Claude logins whose access token has run out are refreshed for `status --json --saved`, the way
-// Claude Code refreshes its own, and the new tokens are written back into the saved profile. Their limits
+// Saved Claude and Codex logins whose access token has run out are refreshed for `status --json --saved`,
+// the way the tool refreshes its own, and the new tokens are written back into the saved profile. Their limits
 // then keep coming without switching to them.
 //
 // A refresh rotates the refresh token: the old one stops working at once. So:
 //   - a profile holding the same refresh token as the live login is never refreshed (that would sign
-//     Claude Code out);
+//     the tool out);
 //   - every saved copy of the old token (the `_previous` backup included) gets the new one;
 //   - refreshing and switching take the same lock, so a switch never copies a login while it changes.
 
@@ -125,33 +125,85 @@ func withClaudeTokens(cred string, t claudeTokens, scopes []string) (string, err
 	return string(out), err
 }
 
-// refreshSavedClaude refreshes the saved logins of `profiles` whose access token has run out. It returns
-// the profiles whose login the provider refused. Called with the lock held and a freshly loaded m.
-func refreshSavedClaude(m *Meta, profiles []string) (revoked map[string]bool) {
+// refresher is how one tool's saved logins are refreshed.
+type refresher struct {
+	tool string
+	// live reads the login the tool is using now.
+	live func() (Snapshot, error)
+	// refreshToken and expiresSoon read a snapshot.
+	refreshToken func(Snapshot) string
+	expiresSoon  func(Snapshot) bool
+	// refresh exchanges a refresh token for new ones and returns how to write them into a snapshot.
+	refresh func(refresh string) (func(Snapshot) (Snapshot, error), error)
+}
+
+var claudeRefresher = refresher{
+	tool:         "claude",
+	live:         func() (Snapshot, error) { return captureLiveClaude() },
+	refreshToken: func(s Snapshot) string { return readClaudeTokens(claudeCred(s)).Refresh },
+	expiresSoon:  func(s Snapshot) bool { return readClaudeTokens(claudeCred(s)).expiresSoon() },
+	refresh: func(rt string) (func(Snapshot) (Snapshot, error), error) {
+		nt, scopes, err := refreshClaudeLogin(rt)
+		if err != nil {
+			return nil, err
+		}
+		return func(s Snapshot) (Snapshot, error) {
+			upd := copySnap(s)
+			for _, k := range []string{"keychain", "file"} {
+				if upd[k] == "" {
+					continue
+				}
+				v, err := withClaudeTokens(upd[k], nt, scopes)
+				if err != nil {
+					return nil, err
+				}
+				upd[k] = v
+			}
+			return upd, nil
+		}, nil
+	},
+}
+
+func copySnap(s Snapshot) Snapshot {
+	out := Snapshot{}
+	for k, v := range s {
+		out[k] = v
+	}
+	return out
+}
+
+// refreshSavedClaude refreshes the saved Claude logins of `profiles` whose access token has run out.
+func refreshSavedClaude(m *Meta, profiles []string) map[string]bool {
+	return refreshSaved(m, claudeRefresher, profiles)
+}
+
+// refreshSaved refreshes the saved logins of `profiles` whose access token has run out, and returns the
+// profiles whose login the provider refused. Called with the lock held and a freshly loaded m.
+func refreshSaved(m *Meta, r refresher, profiles []string) (revoked map[string]bool) {
 	revoked = map[string]bool{}
-	live, err := captureLiveClaude()
+	live, err := r.live()
 	if err != nil {
-		return // can't tell which token Claude Code holds: refresh nothing
+		return // can't tell which token the tool holds: refresh nothing
 	}
 	liveRefresh := ""
 	if live != nil {
-		liveRefresh = readClaudeTokens(claudeCred(live)).Refresh
+		liveRefresh = r.refreshToken(live)
 	}
 	changed := false
 	for _, name := range profiles {
-		e, ok := m.Profiles[name]["claude"]
+		e, ok := m.Profiles[name][r.tool]
 		if !ok {
 			continue
 		}
-		snap, err := blobGet("claude/"+name, e.Chunks)
+		snap, err := blobGet(r.tool+"/"+name, e.Chunks)
 		if err != nil {
 			continue
 		}
-		old := readClaudeTokens(claudeCred(snap))
-		if old.Refresh == "" || !old.expiresSoon() || old.Refresh == liveRefresh {
+		old := r.refreshToken(snap)
+		if old == "" || !r.expiresSoon(snap) || old == liveRefresh {
 			continue
 		}
-		nt, scopes, err := refreshClaudeLogin(old.Refresh)
+		apply, err := r.refresh(old)
 		if errors.Is(err, errLoginRevoked) {
 			revoked[name] = true
 			continue
@@ -161,41 +213,29 @@ func refreshSavedClaude(m *Meta, profiles []string) (revoked map[string]bool) {
 		}
 		// Every saved copy of the old refresh token takes the new one: the old one no longer works.
 		for other, ts := range m.Profiles {
-			oe, ok := ts["claude"]
+			oe, ok := ts[r.tool]
 			if !ok {
 				continue
 			}
 			s := snap
 			if other != name {
-				if s, err = blobGet("claude/"+other, oe.Chunks); err != nil || readClaudeTokens(claudeCred(s)).Refresh != old.Refresh {
+				if s, err = blobGet(r.tool+"/"+other, oe.Chunks); err != nil || r.refreshToken(s) != old {
 					continue
 				}
 			}
-			upd := Snapshot{}
-			for k, v := range s {
-				upd[k] = v
-			}
-			ok = true
-			for _, k := range []string{"keychain", "file"} {
-				if upd[k] == "" {
-					continue
-				}
-				if upd[k], err = withClaudeTokens(upd[k], nt, scopes); err != nil {
-					ok = false
-				}
-			}
-			if !ok {
+			upd, err := apply(s)
+			if err != nil {
 				continue
 			}
-			n, err := blobPut("claude/"+other, upd)
+			n, err := blobPut(r.tool+"/"+other, upd)
 			if err != nil {
-				n, err = blobPut("claude/"+other, upd) // the old token is gone: try once more before giving up
+				n, err = blobPut(r.tool+"/"+other, upd) // the old token is gone: try once more before giving up
 			}
 			if err != nil {
 				continue
 			}
 			oe.Chunks = n
-			m.Profiles[other]["claude"] = oe
+			m.Profiles[other][r.tool] = oe
 			changed = true
 		}
 	}
